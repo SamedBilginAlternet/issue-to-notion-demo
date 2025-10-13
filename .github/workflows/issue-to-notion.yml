@@ -1,0 +1,80 @@
+# .github/workflows/issue-to-notion.yml
+name: Issue → Notion (Daily Report)
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  append-to-notion:
+    runs-on: ubuntu-latest
+    # Environment adını kendi oluşturduğun adla eşleştir (ör. production / staging)
+    environment: production
+
+    # Ortak env'ler
+    env:
+      NOTION_VERSION: "2022-06-28"       # YAML'ın tarihi string değil diye parse etmemesi için tırnaklı
+      IST_TIMEZONE: "Europe/Istanbul"
+
+    steps:
+      - name: Verify env wiring
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}   # Environment Variable
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}   # Environment Secret
+        run: |
+          if [ -z "${NOTION_TOKEN}" ]; then
+            echo "::error:: NOTION_TOKEN yok (Settings → Environments → <env> → Variables)"
+            exit 1
+          fi
+          if [ -z "${NOTION_PAGE_ID}" ]; then
+            echo "::error:: PAGE_ID yok (Settings → Environments → <env> → Secrets)"
+            exit 1
+          fi
+          echo "OK: NOTION_TOKEN ve PAGE_ID mevcut."
+
+      - name: Build payload
+        env:
+          TITLE: ${{ github.event.issue.title }}
+          URL: ${{ github.event.issue.html_url }}
+          NUMBER: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.actor }}
+          IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
+        run: |
+          DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
+
+          cat > body.json <<JSON
+          {
+            "children": [
+              {
+                "object": "block",
+                "type": "numbered_list_item",
+                "numbered_list_item": {
+                  "rich_text": [
+                    { "type": "text", "text": { "content": "${DATE} — #${NUMBER}: " } },
+                    { "type": "text", "text": { "content": "${TITLE}", "link": { "url": "${URL}" } } },
+                    { "type": "text", "text": { "content": " (by ${ACTOR})" } }
+                  ]
+                }
+              }
+            ]
+          }
+          JSON
+
+          echo "Payload built:"
+          cat body.json
+
+      - name: Append to Notion
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}     # Environment Variable
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}     # Environment Secret
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+        run: |
+          curl -sS -X PATCH "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Notion-Version: ${NOTION_VERSION}" \
+            --data @body.json
