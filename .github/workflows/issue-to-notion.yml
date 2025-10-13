@@ -13,7 +13,7 @@ jobs:
   append-to-notion:
     runs-on: ubuntu-latest
     # Environment adını kendi oluşturduğun adla eşleştir (ör. production / staging)
-    environment: production
+    environment: NOTION_TOKEN
 
     # Ortak env'ler
     env:
