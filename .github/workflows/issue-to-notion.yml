@@ -1,9 +1,10 @@
 # .github/workflows/issue-to-notion.yml
-name: Issue → Notion (Daily Report)
+name: Issue → Notion (Daily Report) [DEBUG]
 
 on:
   issues:
     types: [opened]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,29 +13,81 @@ permissions:
 jobs:
   append-to-notion:
     runs-on: ubuntu-latest
-    # Environment adını kendi oluşturduğun adla eşleştir (ör. production / staging)
+
+    # BURAYI DÜZELT: Environment ADI (ör. production / staging). Secret/var adı DEĞİL.
     environment: NOTION_TOKEN
 
-    # Ortak env'ler
     env:
-      NOTION_VERSION: "2022-06-28"       # YAML'ın tarihi string değil diye parse etmemesi için tırnaklı
+      NOTION_VERSION: "2022-06-28"
       IST_TIMEZONE: "Europe/Istanbul"
 
     steps:
-      - name: Verify env wiring
+      - name: Print context
+        run: |
+          echo "Repo: $GITHUB_REPOSITORY"
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Actor: $GITHUB_ACTOR"
+
+      - name: Verify env wiring (maskeli)
         env:
           NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}   # Environment Variable
           NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}   # Environment Secret
         run: |
-          if [ -z "${NOTION_TOKEN}" ]; then
-            echo "::error:: NOTION_TOKEN yok (Settings → Environments → <env> → Variables)"
+          set -euo pipefail
+          if [ -z "${NOTION_TOKEN:-}" ]; then
+            echo "::error:: NOTION_TOKEN yok (Settings → Environments → <env> → Variables)."
             exit 1
           fi
-          if [ -z "${NOTION_PAGE_ID}" ]; then
-            echo "::error:: PAGE_ID yok (Settings → Environments → <env> → Secrets)"
+          if [ -z "${NOTION_PAGE_ID:-}" ]; then
+            echo "::error:: PAGE_ID yok (Settings → Environments → <env> → Secrets)."
             exit 1
           fi
-          echo "OK: NOTION_TOKEN ve PAGE_ID mevcut."
+          LEN=$(printf "%s" "${NOTION_TOKEN}" | wc -c | tr -d ' ')
+          PREFIX=$(printf "%s" "${NOTION_TOKEN}" | cut -c1-6)
+          echo "OK: NOTION_TOKEN length=${LEN}, prefix=${PREFIX}****** (değer maskeli)."
+          echo "OK: PAGE_ID set."
+
+      - name: Sanity GET block (ID & izin testi)
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+        run: |
+          set -euo pipefail
+          echo "GET /v1/blocks/${NOTION_PAGE_ID}"
+          HTTP_CODE=$(curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Notion-Version: ${NOTION_VERSION}" \
+            -w "%{http_code}" -o get_block.json)
+          echo "HTTP_CODE=${HTTP_CODE}"
+          cat get_block.json || true
+          # jq varsa daha okunaklı: cat get_block.json | jq -C '.' || true
+          if [ "${HTTP_CODE}" -eq 401 ]; then
+            echo "::error:: 401 Unauthorized – token yanlış/boş. Internal Integration Secret'ı doğru env'e kaydet."
+            exit 1
+          fi
+          if [ "${HTTP_CODE}" -eq 403 ]; then
+            echo "::error:: 403 Forbidden – sayfayı integrasyona Share→Invite ile 'Can edit' vermemiş olabilirsin."
+            exit 1
+          fi
+          if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -gt 299 ]; then
+            echo "::error:: GET failed. PAGE_ID yanlış olabilir (database ID kullanıyor olabilirsin)."
+            exit 1
+          fi
+
+      - name: Read children count (BEFORE)
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children?page_size=100" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Notion-Version: ${NOTION_VERSION}" > before.json
+          echo "Children BEFORE (raw):"; cat before.json || true
+          BEFORE_COUNT=$(jq '.results | length' before.json 2>/dev/null || echo 0)
+          echo "BEFORE_COUNT=${BEFORE_COUNT}"
 
       - name: Build payload
         env:
@@ -44,8 +97,8 @@ jobs:
           ACTOR: ${{ github.actor }}
           IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
         run: |
+          set -euo pipefail
           DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
-
           cat > body.json <<JSON
           {
             "children": [
@@ -63,18 +116,44 @@ jobs:
             ]
           }
           JSON
+          echo "Payload:"; cat body.json
 
-          echo "Payload built:"
-          cat body.json
-
-      - name: Append to Notion
+      - name: PATCH append children (YAZ)
         env:
-          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}     # Environment Variable
-          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}     # Environment Secret
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
           NOTION_VERSION: ${{ env.NOTION_VERSION }}
         run: |
-          curl -sS -X PATCH "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children" \
+          set -euo pipefail
+          echo "PATCH /v1/blocks/${NOTION_PAGE_ID}/children"
+          HTTP_CODE=$(curl -sS -X PATCH "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children" \
             -H "Authorization: Bearer ${NOTION_TOKEN}" \
             -H "Content-Type: application/json" \
             -H "Notion-Version: ${NOTION_VERSION}" \
-            --data @body.json
+            --data @body.json \
+            -w "%{http_code}" -o patch.json)
+          echo "HTTP_CODE=${HTTP_CODE}"
+          echo "PATCH response:"; cat patch.json || true
+          if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -gt 299 ]; then
+            echo "::error:: PATCH failed (yukarıdaki JSON hata detayı önemli)."
+            exit 1
+          fi
+
+      - name: Read children count (AFTER)
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children?page_size=100" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Notion-Version: ${NOTION_VERSION}" > after.json
+          echo "Children AFTER (raw):"; cat after.json || true
+          AFTER_COUNT=$(jq '.results | length' after.json 2>/dev/null || echo 0)
+          echo "AFTER_COUNT=${AFTER_COUNT}"
+          if [ "${AFTER_COUNT}" -le "${BEFORE_COUNT:-0}" ]; then
+            echo "::warning:: Çocuk sayısı artmadı; görünür bir ekleme yok. Muhtemelen ID database ya da başka sayfa."
+          else
+            echo "✅ Artış var: ${BEFORE_COUNT} → ${AFTER_COUNT}"
+          fi
