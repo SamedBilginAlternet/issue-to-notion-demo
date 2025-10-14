@@ -1,159 +1,127 @@
-name: Issue → Notion (Daily Report)
+name: Issue → Notion (Board Sync)
 
 on:
   issues:
-    types: [opened]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  issues: read
+    types: [opened, edited, labeled, unlabeled, assigned, unassigned, reopened, closed]
 
 jobs:
-  append-to-notion:
+  sync-to-notion:
     runs-on: ubuntu-latest
-    # Environment ADI: sende böyle kalsın
-    environment: NOTION_TOKEN
-
-    env:
-      NOTION_VERSION: "2022-06-28"
-      IST_TIMEZONE: "Europe/Istanbul"
 
     steps:
-      - name: Print context
-        run: |
-          echo "Repo: $GITHUB_REPOSITORY"
-          echo "Event: $GITHUB_EVENT_NAME"
-          echo "Actor: $GITHUB_ACTOR"
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-      - name: Verify env wiring (masked)
-        env:
-          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}   # Env Variable
-          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}   # Env Secret
-        run: |
-          set -euo pipefail
-          [ -n "${NOTION_TOKEN:-}" ] || { echo "::error:: NOTION_TOKEN yok (Env Variables)."; exit 1; }
-          [ -n "${NOTION_PAGE_ID:-}" ] || { echo "::error:: PAGE_ID yok (Env Secrets)."; exit 1; }
-          LEN=$(printf "%s" "${NOTION_TOKEN}" | wc -c | tr -d ' ')
-          echo "OK: NOTION_TOKEN length=${LEN} (masked). PAGE_ID set."
+      - name: Install Notion SDK
+        run: npm install @notionhq/client
 
-      - name: Sanity GET (blocks endpoint)
+      - name: Upsert issue to Notion
         env:
-          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
-          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
-          NOTION_VERSION: ${{ env.NOTION_VERSION }}
-        run: |
-          set -e
-          echo "GET /v1/blocks/${NOTION_PAGE_ID}"
-          HTTP=$(curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}" \
-            -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Notion-Version: ${NOTION_VERSION}" \
-            -w "%{http_code}" -o get_block.json)
-          echo "HTTP_CODE=${HTTP}"
-          cat get_block.json || true
-          if [ "${HTTP}" -eq 401 ]; then echo "::error:: 401 Unauthorized (token)"; exit 1; fi
-          if [ "${HTTP}" -eq 403 ]; then echo "::error:: 403 Forbidden (Share→Invite→Can edit eksik)"; exit 1; fi
-          if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then echo "::error:: GET failed (PAGE_ID yanlış olabilir)"; exit 1; fi
-
-      - name: Build payload (rich, single-link) — FIXED JSON ESCAPING
-        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_ISSUES_DB_ID: ${{ secrets.NOTION_ISSUES_DB_ID }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
-          IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
-          REPO: ${{ github.repository }}
-          ACTOR: ${{ github.actor }}
         run: |
-          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const { Client } = require('@notionhq/client');
 
-          DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
-          TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
-          URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
-          NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
-          BODY="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")"
-          LABELS="$(jq -r '[.issue.labels[].name] | join(", ")' "$GITHUB_EVENT_PATH")"
+          // --- CONFIG: label -> Status eşlemesi (öncelik sırası yukarıdan aşağı) ---
+          const LABEL_TO_STATUS = [
+            { match: ['done', 'completed', 'closed'], status: 'Done' },
+            { match: ['in-progress', 'progress', 'doing', 'wip'], status: 'In progress' },
+            { match: ['todo', 'not-started', 'backlog'], status: 'Not started' },
+          ];
 
-          # Gövdeyi güvenli uzunlukta kısalt
-          BODY_TRUNC="$(printf '%s' "$BODY" | head -c 500)"
-          [ -n "${LABELS}" ] || LABELS="<none>"
+          // Varsayılan durum (etiket bulunamazsa ve issue açık ise)
+          const DEFAULT_OPEN_STATUS = 'Not started';
+          // Issue kapalıysa override:
+          const CLOSED_STATUS = 'Done';
 
-          # Tüm stringleri jq ile JSON-escape ederek yaz
-          jq -n \
-            --arg date "$DATE" \
-            --arg number "$NUMBER" \
-            --arg title "$TITLE" \
-            --arg url "$URL" \
-            --arg actor "$ACTOR" \
-            --arg body "$BODY_TRUNC" \
-            --arg labels "$LABELS" \
-            '
-            {
-              children: [
-                {
-                  object: "block",
-                  type: "heading_2",
-                  heading_2: { rich_text: [ { type: "text", text: { content: "Issues — \($date)" } } ] }
-                },
-                {
-                  object: "block",
-                  type: "numbered_list_item",
-                  numbered_list_item: {
-                    rich_text: [
-                      { type: "text", text: { content: "\($date) — #\($number): " } },
-                      { type: "text", text: { content: $title, link: { url: $url } }, annotations: { bold: true } },
-                      { type: "text", text: { content: "  " } },
-                      { type: "text", text: { content: "(\($actor))" }, annotations: { italic: true, color: "gray" } }
-                    ],
-                    children: [
-                      {
-                        object: "block",
-                        type: "paragraph",
-                        paragraph: { rich_text: [ { type: "text", text: { content: $body } } ] }
-                      },
-                      {
-                        object: "block",
-                        type: "bulleted_list_item",
-                        bulleted_list_item: {
-                          rich_text: [
-                            { type: "text", text: { content: "Labels: \($labels)" }, annotations: { bold: true, color: "gray" } }
-                          ]
-                        }
-                      }
-                    ]
-                  }
-                },
-                { object: "block", type: "divider", divider: {} }
-              ]
-            }' > body.json
+          // --- Yardımcılar ---
+          const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const issue = ev.issue;
 
-          echo "Payload:"; cat body.json
+          if (!issue) {
+            console.log('No issue payload; exiting.');
+            process.exit(0);
+          }
 
-      - name: PATCH append children
-        env:
-          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
-          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
-          NOTION_VERSION: ${{ env.NOTION_VERSION }}
-        run: |
-          set -e
-          echo "PATCH /v1/blocks/${NOTION_PAGE_ID}/children"
-          HTTP=$(curl -sS -X PATCH "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children" \
-            -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -H "Notion-Version: ${NOTION_VERSION}" \
-            --data @body.json \
-            -w "%{http_code}" -o patch.json)
-          echo "HTTP_CODE=${HTTP}"
-          echo "PATCH response:"; cat patch.json || true
-          if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then
-            echo "::error:: PATCH failed (üstteki JSON detayına bak)."
-            exit 1
-          fi
+          const notion = new Client({ auth: process.env.NOTION_TOKEN });
+          const database_id = process.env.NOTION_ISSUES_DB_ID;
 
-      - name: List last children (optional)
-        if: always()
-        env:
-          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
-          NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
-          NOTION_VERSION: ${{ env.NOTION_VERSION }}
-        run: |
-          curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children?page_size=10" \
-            -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Notion-Version: ${NOTION_VERSION}" | sed 's/"/\\"/g' | sed 's/.*/CHILDREN: &/'
+          const ghLabels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name || '').toLowerCase());
+          const assignees = (issue.assignees || []).map(a => a.login);
+          const assigneeText = assignees.length ? assignees.join(', ') : (issue.assignee?.login || '');
+
+          // Status kararı:
+          let statusName = DEFAULT_OPEN_STATUS;
+          if (issue.state === 'closed') {
+            statusName = CLOSED_STATUS;
+          } else {
+            for (const rule of LABEL_TO_STATUS) {
+              if (ghLabels.some(l => rule.match.includes(l))) {
+                statusName = rule.status;
+                break;
+              }
+            }
+          }
+
+          // Notion’da aynı Issue Number varsa UPDATE, yoksa CREATE
+          async function findExistingPageByIssueNumber(number) {
+            const resp = await notion.databases.query({
+              database_id,
+              filter: {
+                property: 'Issue Number',
+                number: { equals: number }
+              },
+              page_size: 1
+            });
+            return resp.results?.[0];
+          }
+
+          function notionPropsFromIssue() {
+            return {
+              'Name': {
+                title: [{ type: 'text', text: { content: issue.title || `#${issue.number}` } }]
+              },
+              'Assign': {
+                rich_text: assigneeText
+                  ? [{ type: 'text', text: { content: assigneeText } }]
+                  : []
+              },
+              'Status': {
+                status: { name: statusName }
+              },
+              'Issue Number': {
+                number: issue.number
+              },
+              'Issue URL': {
+                url: issue.html_url
+              }
+            };
+          }
+
+          (async () => {
+            try {
+              const existing = await findExistingPageByIssueNumber(issue.number);
+              if (existing) {
+                await notion.pages.update({
+                  page_id: existing.id,
+                  properties: notionPropsFromIssue()
+                });
+                console.log(`Updated Notion page for issue #${issue.number}`);
+              } else {
+                await notion.pages.create({
+                  parent: { database_id },
+                  properties: notionPropsFromIssue()
+                });
+                console.log(`Created Notion page for issue #${issue.number}`);
+              }
+            } catch (err) {
+              console.error('Notion sync failed:', err?.message || err);
+              process.exit(1);
+            }
+          })();
+          NODE
