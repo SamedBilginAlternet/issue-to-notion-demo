@@ -52,73 +52,77 @@ jobs:
           if [ "${HTTP}" -eq 403 ]; then echo "::error:: 403 Forbidden (Share→Invite→Can edit eksik)"; exit 1; fi
           if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then echo "::error:: GET failed (PAGE_ID yanlış olabilir)"; exit 1; fi
 
-      - name: Build payload (rich)
-        env:
-          GITHUB_EVENT_PATH: ${{ github.event_path }}
-          IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
-          REPO: ${{ github.repository }}
-          ACTOR: ${{ github.actor }}
-        run: |
-          set -e
-          DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
-          TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
-          URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
-          NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
-          BODY="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")"
-          LABELS="$(jq -r '[.issue.labels[].name] | join(", ")' "$GITHUB_EVENT_PATH")"
-          BODY_TRUNC="$(printf '%s' "$BODY" | head -c 500)"
+     - name: Build payload (rich, single-link)
+  env:
+    GITHUB_EVENT_PATH: ${{ github.event_path }}
+    IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
+    REPO: ${{ github.repository }}
+    ACTOR: ${{ github.actor }}
+  run: |
+    set -e
+    DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
+    TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
+    URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
+    NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
+    BODY="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")"
+    LABELS="$(jq -r '[.issue.labels[].name] | join(", ")' "$GITHUB_EVENT_PATH")"
+    BODY_TRUNC="$(printf '%s' "$BODY" | head -c 500)"
 
-          cat > body.json <<JSON
-          {
+    cat > body.json <<JSON
+    {
+      "children": [
+        {
+          "object": "block",
+          "type": "heading_2",
+          "heading_2": {
+            "rich_text": [
+              { "type": "text", "text": { "content": "Issues — ${DATE}" } }
+            ]
+          }
+        },
+        {
+          "object": "block",
+          "type": "numbered_list_item",
+          "numbered_list_item": {
+            "rich_text": [
+              { "type": "text", "text": { "content": "${DATE} — #${NUMBER}: " } },
+              { "type": "text", "text": { "content": "${TITLE}", "link": { "url": "${URL}" } },
+                "annotations": { "bold": true } },
+              { "type": "text", "text": { "content": "  " } },
+              { "type": "text", "text": { "content": "(${ACTOR})" },
+                "annotations": { "italic": true, "color": "gray" } }
+            ],
             "children": [
               {
                 "object": "block",
-                "type": "heading_2",
-                "heading_2": {
+                "type": "paragraph",
+                "paragraph": {
                   "rich_text": [
-                    { "type": "text", "text": { "content": "Issues — ${DATE}" } }
+                    { "type": "text", "text": { "content": "${BODY_TRUNC}" } }
                   ]
                 }
               },
               {
                 "object": "block",
-                "type": "numbered_list_item",
-                "numbered_list_item": {
+                "type": "bulleted_list_item",
+                "bulleted_list_item": {
                   "rich_text": [
-                    { "type": "text", "text": { "content": "${DATE} — #${NUMBER}: " } },
-                    { "type": "text", "text": { "content": "${TITLE}", "link": { "url": "${URL}" } },
-                      "annotations": { "bold": true } },
-                    { "type": "text", "text": { "content": "  " } },
-                    { "type": "text", "text": { "content": "(${ACTOR})" },
-                      "annotations": { "italic": true, "color": "gray" } }
-                  ],
-                  "children": [
-                    {
-                      "object": "block",
-                      "type": "paragraph",
-                      "paragraph": { "rich_text": [ { "type": "text", "text": { "content": "${BODY_TRUNC}" } } ] }
-                    },
-                    {
-                      "object": "block",
-                      "type": "bulleted_list_item",
-                      "bulleted_list_item": {
-                        "rich_text": [
-                          { "type": "text",
-                            "text": { "content": "Labels: ${LABELS:-<none>}" },
-                            "annotations": { "bold": true, "color": "gray" } }
-                        ]
-                      }
-                    },
-                    { "object": "block", "type": "bookmark", "bookmark": { "url": "${URL}" } }
+                    { "type": "text",
+                      "text": { "content": "Labels: ${LABELS:-<none>}" },
+                      "annotations": { "bold": true, "color": "gray" } }
                   ]
                 }
-              },
-              { "object": "block", "type": "divider", "divider": {} }
+              }
             ]
           }
-          JSON
+        },
+        { "object": "block", "type": "divider", "divider": {} }
+      ]
+    }
+    JSON
 
-          echo "Payload:"; cat body.json
+    echo "Payload:"; cat body.json
+
 
       - name: PATCH append children
         env:
