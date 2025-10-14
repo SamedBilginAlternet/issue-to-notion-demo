@@ -13,7 +13,6 @@ jobs:
   sync-to-notion-board:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: NOTİON_TOKEN  # <-- Environments altında tanımlı ad (gerekirse onay akışı da burada çalışır)
 
     steps:
       - name: Print context
@@ -29,7 +28,7 @@ jobs:
           NOTION_DB_ID:  ${{ secrets.PAGE_ID || vars.PAGE_ID }}
         run: |
           set -euo pipefail
-          [ -n "${NOTION_TOKEN:-}" ] || { echo "::error:: NOTION_TOKEN tanımlı değil (Environment veya Repo scope'ta secret/variable ekleyin)."; exit 1; }
+          [ -n "${NOTION_TOKEN:-}" ] || { echo "::error:: NOTION_TOKEN tanımlı değil (Secret veya Variables ekleyin)."; exit 1; }
           [ -n "${NOTION_DB_ID:-}" ]  || { echo "::error:: PAGE_ID (DB ID) secret/variable eksik."; exit 1; }
           echo "OK: NOTION_TOKEN ve NOTION_DB_ID mevcut."
 
@@ -50,4 +49,102 @@ jobs:
           if [ "${HTTP}" -eq 404 ]; then echo "::error:: PAGE_ID bir database ID değil (ya da entegrasyon paylaşılmadı)."; exit 1; fi
           if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then echo "::error:: GET database failed"; exit 1; fi
 
-      - nam
+      - name: Derive fields from issue payload
+        id: derive
+        env:
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
+          URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
+          NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
+          STATE="$(jq -r '.issue.state' "$GITHUB_EVENT_PATH")" # open|closed
+          ASSIGNEES_TEXT="$(jq -r '[.issue.assignees[]?.login] | if length>0 then join(", ") else "<none>" end' "$GITHUB_EVENT_PATH")"
+          STATUS="$(jq -r '
+            (.issue.state | ascii_downcase) as $state |
+            ( [ .issue.labels[]?.name | ascii_downcase ] ) as $labels |
+            if $state == "closed" then "Done"
+            elif ( $labels | any(.=="done" or .=="completed" or .=="closed" or .=="finish" or .=="bitti") ) then "Done"
+            elif ( $labels | any(.=="in-progress" or .=="progress" or .=="doing" or .=="wip" or .=="ongoing") ) then "In progress"
+            elif ( $labels | any(.=="todo" or .=="not-started" or .=="backlog") ) then "Not started"
+            else "Not started" end
+          ' "$GITHUB_EVENT_PATH")"
+          echo "title=$TITLE"                    >> "$GITHUB_OUTPUT"
+          echo "url=$URL"                        >> "$GITHUB_OUTPUT"
+          echo "number=$NUMBER"                  >> "$GITHUB_OUTPUT"
+          echo "status=$STATUS"                  >> "$GITHUB_OUTPUT"
+          echo "assignees_text=$ASSIGNEES_TEXT"  >> "$GITHUB_OUTPUT"
+
+      - name: Build Notion properties JSON
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg title "${{ steps.derive.outputs.title }}" \
+            --arg assign "${{ steps.derive.outputs.assignees_text }}" \
+            --arg status "${{ steps.derive.outputs.status }}" \
+            --arg url "${{ steps.derive.outputs.url }}" \
+            --argjson number "${{ steps.derive.outputs.number }}" \
+            '
+            {
+              "Name": { "title": [ { "type":"text", "text":{ "content": $title } } ] },
+              "Assign": { "rich_text": ($assign == "<none>" ? [] : [ { "type":"text", "text":{ "content": $assign } } ]) },
+              "Status": { "status": { "name": $status } },
+              "Issue Number": { "number": $number },
+              "Issue URL": { "url": $url }
+            }' > notion_props.json
+          echo "Props:"; cat notion_props.json
+
+      - name: Query Notion DB by Issue Number
+        id: query
+        env:
+          NOTION_VERSION: "2022-06-28"
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN || vars.NOTION_TOKEN }}
+          NOTION_DB_ID:  ${{ secrets.PAGE_ID || vars.PAGE_ID }}
+          ISSUE_NUMBER:   ${{ steps.derive.outputs.number }}
+        run: |
+          set -euo pipefail
+          QUERY_PAYLOAD="$(jq -n --argjson num "$ISSUE_NUMBER" '
+            { filter: { property: "Issue Number", number: { equals: $num } }, page_size: 1 }')"
+          HTTP=$(curl -sS -X POST "https://api.notion.com/v1/databases/${NOTION_DB_ID}/query" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Notion-Version: ${NOTION_VERSION}" \
+            -H "Content-Type: application/json" \
+            --data "${QUERY_PAYLOAD}" \
+            -w "%{http_code}" -o query.json)
+          echo "QUERY HTTP=$HTTP"
+          cat query.json
+          [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Notion DB query failed"; exit 1; }
+          PAGE_ID="$(jq -r '.results[0]?.id // ""' query.json)"
+          echo "page_id=$PAGE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Upsert → Update if exists else Create
+        env:
+          NOTION_VERSION: "2022-06-28"
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN || vars.NOTION_TOKEN }}
+          NOTION_DB_ID:  ${{ secrets.PAGE_ID || vars.PAGE_ID }}
+          PAGE_ID:       ${{ steps.query.outputs.page_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PAGE_ID" ]; then
+            echo "Updating page $PAGE_ID"
+            HTTP=$(curl -sS -X PATCH "https://api.notion.com/v1/pages/${PAGE_ID}" \
+              -H "Authorization: Bearer ${NOTION_TOKEN}" \
+              -H "Notion-Version: ${NOTION_VERSION}" \
+              -H "Content-Type: application/json" \
+              --data "$(jq -c '{ properties: . }' notion_props.json)" \
+              -w "%{http_code}" -o update.json)
+            echo "PATCH HTTP=$HTTP"; cat update.json || true
+            [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Update failed"; exit 1; }
+          else
+            echo "Creating new page in DB"
+            CREATE_PAYLOAD="$(jq -n --arg db "${NOTION_DB_ID}" --slurpfile p notion_props.json \
+              '{ parent: { database_id: $db }, properties: $p[0] }')"
+            HTTP=$(curl -sS -X POST "https://api.notion.com/v1/pages" \
+              -H "Authorization: Bearer ${NOTION_TOKEN}" \
+              -H "Notion-Version: ${NOTION_VERSION}" \
+              -H "Content-Type: application/json" \
+              --data "${CREATE_PAYLOAD}" \
+              -w "%{http_code}" -o create.json)
+            echo "POST HTTP=$HTTP"; cat create.json || true
+            [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Create failed"; exit 1; }
+          fi
