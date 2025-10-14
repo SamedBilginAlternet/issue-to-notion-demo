@@ -13,7 +13,7 @@ jobs:
   append-to-notion:
     runs-on: ubuntu-latest
     # Environment ADI (ör. production). Secret/var adı DEĞİL.
-    environment: production
+    environment: NOTION_TOKEN
 
     env:
       NOTION_VERSION: "2022-06-28"
