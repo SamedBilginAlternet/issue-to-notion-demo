@@ -33,22 +33,30 @@ jobs:
           [ -n "${NOTION_DB_ID:-}" ]  || { echo "::error:: PAGE_ID (DB ID) secret/variable eksik."; exit 1; }
           echo "OK: NOTION_TOKEN ve NOTION_DB_ID mevcut."
 
-      - name: Sanity GET (database)
+      - name: Read DB schema (discover properties)
+        id: schema
         env:
           NOTION_VERSION: "2022-06-28"
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN || vars.NOTION_TOKEN }}
           NOTION_DB_ID:  ${{ secrets.PAGE_ID || vars.PAGE_ID }}
         run: |
-          set -e
-          echo "GET /v1/databases/${NOTION_DB_ID}"
-          HTTP=$(curl -sS -X GET "https://api.notion.com/v1/databases/${NOTION_DB_ID}" \
+          set -euo pipefail
+          curl -sS -X GET "https://api.notion.com/v1/databases/${NOTION_DB_ID}" \
             -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Notion-Version: ${NOTION_VERSION}" \
-            -w "%{http_code}" -o db.json)
-          echo "HTTP_CODE=${HTTP}"
-          cat db.json || true
-          if [ "${HTTP}" -eq 404 ]; then echo "::error:: PAGE_ID bir database ID değil (ya da entegrasyon paylaşılmadı)."; exit 1; fi
-          if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then echo "::error:: GET database failed"; exit 1; fi
+            -H "Notion-Version: ${NOTION_VERSION}" > db.json
+          cat db.json | head -c 8000 || true
+
+          HAS_ISSUE_NUMBER=$(jq -r '.properties | has("Issue Number")' db.json)
+          HAS_ISSUE_URL=$(jq -r '.properties | has("Issue URL")' db.json)
+          HAS_ASSIGN=$(jq -r '.properties | has("Assign")' db.json)
+          HAS_STATUS=$(jq -r '.properties | has("Status")' db.json)
+          HAS_NAME=$(jq -r '.properties | has("Name")' db.json)
+
+          echo "has_issue_number=$HAS_ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "has_issue_url=$HAS_ISSUE_URL"       >> "$GITHUB_OUTPUT"
+          echo "has_assign=$HAS_ASSIGN"             >> "$GITHUB_OUTPUT"
+          echo "has_status=$HAS_STATUS"             >> "$GITHUB_OUTPUT"
+          echo "has_name=$HAS_NAME"                 >> "$GITHUB_OUTPUT"
 
       - name: Derive fields from issue payload
         id: derive
@@ -60,7 +68,11 @@ jobs:
           URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
           NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
           STATE="$(jq -r '.issue.state' "$GITHUB_EVENT_PATH")" # open|closed
+
+          # Assignee -> "user1, user2" veya "<none>"
           ASSIGNEES_TEXT="$(jq -r '[.issue.assignees[]?.login] | if length>0 then join(", ") else "<none>" end' "$GITHUB_EVENT_PATH")"
+
+          # Label -> Status mapping (state=closed => Done)
           STATUS="$(jq -r '
             (.issue.state | ascii_downcase) as $state |
             ( [ .issue.labels[]?.name | ascii_downcase ] ) as $labels |
@@ -70,21 +82,38 @@ jobs:
             elif ( $labels | any(.=="todo" or .=="not-started" or .=="backlog") ) then "Not started"
             else "Not started" end
           ' "$GITHUB_EVENT_PATH")"
+
           echo "title=$TITLE"                    >> "$GITHUB_OUTPUT"
           echo "url=$URL"                        >> "$GITHUB_OUTPUT"
           echo "number=$NUMBER"                  >> "$GITHUB_OUTPUT"
           echo "status=$STATUS"                  >> "$GITHUB_OUTPUT"
           echo "assignees_text=$ASSIGNEES_TEXT"  >> "$GITHUB_OUTPUT"
 
-      - name: Build Notion properties JSON
+      - name: Build Notion properties JSON (only existing props)
+        env:
+          TITLE_OUT:       ${{ steps.derive.outputs.title }}
+          ASSIGNEES_OUT:   ${{ steps.derive.outputs.assignees_text }}
+          STATUS_OUT:      ${{ steps.derive.outputs.status }}
+          URL_OUT:         ${{ steps.derive.outputs.url }}
+          NUMBER_OUT:      ${{ steps.derive.outputs.number }}
+          HAS_ASSIGN:      ${{ steps.schema.outputs.has_assign }}
+          HAS_STATUS:      ${{ steps.schema.outputs.has_status }}
+          HAS_ISSUE_NUMBER:${{ steps.schema.outputs.has_issue_number }}
+          HAS_ISSUE_URL:   ${{ steps.schema.outputs.has_issue_url }}
+          HAS_NAME:        ${{ steps.schema.outputs.has_name }}
         run: |
           set -euo pipefail
           jq -n \
-            --arg title "${{ steps.derive.outputs.title }}" \
-            --arg assign "${{ steps.derive.outputs.assignees_text }}" \
-            --arg status "${{ steps.derive.outputs.status }}" \
-            --arg url "${{ steps.derive.outputs.url }}" \
-            --arg number "${{ steps.derive.outputs.number }}" \
+            --arg title   "$TITLE_OUT" \
+            --arg assign  "$ASSIGNEES_OUT" \
+            --arg status  "$STATUS_OUT" \
+            --arg url     "$URL_OUT" \
+            --arg number  "$NUMBER_OUT" \
+            --arg has_assign   "$HAS_ASSIGN" \
+            --arg has_status   "$HAS_STATUS" \
+            --arg has_num      "$HAS_ISSUE_NUMBER" \
+            --arg has_url      "$HAS_ISSUE_URL" \
+            --arg has_name     "$HAS_NAME" \
             '
             def assignProp($a):
               if $a == "<none>" then
@@ -93,28 +122,65 @@ jobs:
                 { "rich_text": [ { "type":"text", "text": { "content": $a } } ] }
               end;
 
-            {
-              "Name": { "title": [ { "type":"text", "text": { "content": $title } } ] },
-              "Assign": assignProp($assign),
-              "Status": { "status": { "name": $status } },
-              "Issue Number": { "number": ($number | tonumber) },
-              "Issue URL": { "url": $url }
-            }' > notion_props.json
+            # Baz objeyi oluştur (Name mevcutsa ekle, değilse boş)
+            ( if $has_name == "true"
+              then { "Name": { "title": [ { "type":"text", "text": { "content": $title } } ] } }
+              else {}
+              end
+            )
+            +
+            ( if $has_assign == "true"
+              then { "Assign": assignProp($assign) }
+              else {}
+              end
+            )
+            +
+            ( if $has_status == "true"
+              then { "Status": { "status": { "name": $status } } }
+              else {}
+              end
+            )
+            +
+            ( if $has_num == "true"
+              then { "Issue Number": { "number": ($number | tonumber) } }
+              else {}
+              end
+            )
+            +
+            ( if $has_url == "true"
+              then { "Issue URL": { "url": $url } }
+              else {}
+              end
+            )
+            ' > notion_props.json
           echo "Props:"; cat notion_props.json
 
-
-
-      - name: Query Notion DB by Issue Number
+      - name: Query Notion DB by unique key (Issue Number → Issue URL → Name)
         id: query
         env:
           NOTION_VERSION: "2022-06-28"
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN || vars.NOTION_TOKEN }}
           NOTION_DB_ID:  ${{ secrets.PAGE_ID || vars.PAGE_ID }}
-          ISSUE_NUMBER:   ${{ steps.derive.outputs.number }}
+          TITLE_OUT:     ${{ steps.derive.outputs.title }}
+          URL_OUT:       ${{ steps.derive.outputs.url }}
+          NUMBER_OUT:    ${{ steps.derive.outputs.number }}
+          HAS_ISSUE_NUMBER:${{ steps.schema.outputs.has_issue_number }}
+          HAS_ISSUE_URL: ${{ steps.schema.outputs.has_issue_url }}
+          HAS_NAME:      ${{ steps.schema.outputs.has_name }}
         run: |
           set -euo pipefail
-          QUERY_PAYLOAD="$(jq -n --argjson num "$ISSUE_NUMBER" '
-            { filter: { property: "Issue Number", number: { equals: $num } }, page_size: 1 }')"
+          if [ "${HAS_ISSUE_NUMBER}" = "true" ]; then
+            QUERY_PAYLOAD="$(jq -n --argjson num "$NUMBER_OUT" '{ filter: { property: "Issue Number", number: { equals: $num } }, page_size: 1 }')"
+          elif [ "${HAS_ISSUE_URL}" = "true" ]; then
+            QUERY_PAYLOAD="$(jq -n --arg url "$URL_OUT" '{ filter: { property: "Issue URL", url: { equals: $url } }, page_size: 1 }')"
+          elif [ "${HAS_NAME}" = "true" ]; then
+            QUERY_PAYLOAD="$(jq -n --arg title "$TITLE_OUT" '{ filter: { property: "Name", title: { equals: $title } }, page_size: 1 }')"
+          else
+            echo "::warning:: Ne Issue Number, ne Issue URL, ne de Name property var; her zaman create yapacağız."
+            QUERY_PAYLOAD='{"page_size":1}'
+          fi
+
+          echo "Query payload:"; echo "$QUERY_PAYLOAD"
           HTTP=$(curl -sS -X POST "https://api.notion.com/v1/databases/${NOTION_DB_ID}/query" \
             -H "Authorization: Bearer ${NOTION_TOKEN}" \
             -H "Notion-Version: ${NOTION_VERSION}" \
@@ -147,8 +213,9 @@ jobs:
             [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Update failed"; exit 1; }
           else
             echo "Creating new page in DB"
-            CREATE_PAYLOAD="$(jq -n --arg db "${NOTION_DB_ID}" --slurpfile p notion_props.json \
-              '{ parent: { database_id: $db }, properties: $p[0] }')"
+            CREATE_PAYLOAD="$(jq -n --slurpfile p notion_props.json \
+              '{ parent: { database_id: env.NOTION_DB_ID }, properties: $p[0] }')"
+            echo "Create payload:"; echo "$CREATE_PAYLOAD"
             HTTP=$(curl -sS -X POST "https://api.notion.com/v1/pages" \
               -H "Authorization: Bearer ${NOTION_TOKEN}" \
               -H "Notion-Version: ${NOTION_VERSION}" \
