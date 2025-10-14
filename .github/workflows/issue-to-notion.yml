@@ -1,127 +1,148 @@
-name: Issue → Notion (Board Sync)
+name: Issues → Notion Board (Upsert)
 
 on:
   issues:
     types: [opened, edited, labeled, unlabeled, assigned, unassigned, reopened, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
 
 jobs:
-  sync-to-notion:
+  sync-to-notion-board:
     runs-on: ubuntu-latest
 
+    env:
+      NOTION_VERSION: "2022-06-28"
+
     steps:
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      - name: Print context
+        run: |
+          echo "Repo: $GITHUB_REPOSITORY"
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Actor: $GITHUB_ACTOR"
 
-      - name: Install Notion SDK
-        run: npm install @notionhq/client
-
-      - name: Upsert issue to Notion
+      - name: Verify secrets/vars
         env:
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
           NOTION_ISSUES_DB_ID: ${{ secrets.NOTION_ISSUES_DB_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "${NOTION_TOKEN:-}" ] || { echo "::error:: vars.NOTION_TOKEN eksik"; exit 1; }
+          [ -n "${NOTION_ISSUES_DB_ID:-}" ] || { echo "::error:: secrets.NOTION_ISSUES_DB_ID eksik"; exit 1; }
+          echo "OK: Env wired."
+
+      - name: Derive fields from issue payload
+        id: derive
+        env:
           GITHUB_EVENT_PATH: ${{ github.event_path }}
         run: |
-          node - <<'NODE'
-          const fs = require('fs');
-          const { Client } = require('@notionhq/client');
+          set -euo pipefail
+          TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
+          URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
+          NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
+          STATE="$(jq -r '.issue.state' "$GITHUB_EVENT_PATH")" # open|closed
+          LABELS_JSON="$(jq -c '[.issue.labels[]?.name // empty]' "$GITHUB_EVENT_PATH")"
+          ASSIGNEES_JSON="$(jq -c '[.issue.assignees[]?.login // empty]' "$GITHUB_EVENT_PATH")"
 
-          // --- CONFIG: label -> Status eşlemesi (öncelik sırası yukarıdan aşağı) ---
-          const LABEL_TO_STATUS = [
-            { match: ['done', 'completed', 'closed'], status: 'Done' },
-            { match: ['in-progress', 'progress', 'doing', 'wip'], status: 'In progress' },
-            { match: ['todo', 'not-started', 'backlog'], status: 'Not started' },
-          ];
+          # Assignee metni
+          ASSIGNEES_TEXT="$(node -e 'const a=JSON.parse(process.env.ASSIGNEES_JSON||"[]"); console.log(a.length?a.join(", "):"<none>");' )"
 
-          // Varsayılan durum (etiket bulunamazsa ve issue açık ise)
-          const DEFAULT_OPEN_STATUS = 'Not started';
-          // Issue kapalıysa override:
-          const CLOSED_STATUS = 'Done';
+          # Label -> Status (kapalı ise Done)
+          STATUS="$(node -e '
+            const labels=(process.env.LABELS_JSON?JSON.parse(process.env.LABELS_JSON):[]).map(s=>(s||"").toLowerCase());
+            const state=(process.env.STATE||"").toLowerCase();
+            if(state==="closed"){ console.log("Done"); process.exit(0); }
+            const map=[
+              {keys:["done","completed","closed","finish","bitti"], val:"Done"},
+              {keys:["in-progress","progress","doing","wip","ongoing"], val:"In progress"},
+              {keys:["todo","not-started","backlog"], val:"Not started"},
+            ];
+            for(const m of map){ if(labels.some(l=>m.keys.includes(l))) { console.log(m.val); process.exit(0); } }
+            console.log("Not started");
+          ' )"
 
-          // --- Yardımcılar ---
-          const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-          const issue = ev.issue;
+          echo "title=$TITLE" >> $GITHUB_OUTPUT
+          echo "url=$URL" >> $GITHUB_OUTPUT
+          echo "number=$NUMBER" >> $GITHUB_OUTPUT
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          echo "assignees_text=$ASSIGNEES_TEXT" >> $GITHUB_OUTPUT
 
-          if (!issue) {
-            console.log('No issue payload; exiting.');
-            process.exit(0);
-          }
+      - name: Build Notion properties JSON
+        id: props
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg title "${{ steps.derive.outputs.title }}" \
+            --arg assign "${{ steps.derive.outputs.assignees_text }}" \
+            --arg status "${{ steps.derive.outputs.status }}" \
+            --arg url "${{ steps.derive.outputs.url }}" \
+            --argjson number "${{ steps.derive.outputs.number }}" \
+            '
+            {
+              "Name": { "title": [ { "type":"text", "text":{ "content": $title } } ] },
+              "Assign": { "rich_text": ($assign == "<none>" ? [] : [ { "type":"text", "text":{ "content": $assign } } ]) },
+              "Status": { "status": { "name": $status } },
+              "Issue Number": { "number": $number },
+              "Issue URL": { "url": $url }
+            }' > notion_props.json
+          echo "Props:"; cat notion_props.json
 
-          const notion = new Client({ auth: process.env.NOTION_TOKEN });
-          const database_id = process.env.NOTION_ISSUES_DB_ID;
+      - name: Query Notion DB by Issue Number
+        id: query
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_ISSUES_DB_ID: ${{ secrets.NOTION_ISSUES_DB_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+          ISSUE_NUMBER: ${{ steps.derive.outputs.number }}
+        run: |
+          set -euo pipefail
+          # /v1/databases/{id}/query with filter { number equals ISSUE_NUMBER }
+          QUERY_PAYLOAD="$(jq -n --argjson num "$ISSUE_NUMBER" '
+            { filter: { property: "Issue Number", number: { equals: $num } }, page_size: 1 }')"
+          HTTP=$(curl -sS -X POST "https://api.notion.com/v1/databases/${NOTION_ISSUES_DB_ID}/query" \
+            -H "Authorization: Bearer ${NOTION_TOKEN}" \
+            -H "Notion-Version: ${NOTION_VERSION}" \
+            -H "Content-Type: application/json" \
+            --data "${QUERY_PAYLOAD}" \
+            -w "%{http_code}" -o query.json)
+          echo "QUERY HTTP=$HTTP"
+          cat query.json
+          if [ "$HTTP" -lt 200 ] || [ "$HTTP" -gt 299 ]; then
+            echo "::error:: Notion DB query failed"; exit 1;
+          fi
+          PAGE_ID="$(jq -r '.results[0]?.id // ""' query.json)"
+          echo "page_id=$PAGE_ID" >> $GITHUB_OUTPUT
 
-          const ghLabels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name || '').toLowerCase());
-          const assignees = (issue.assignees || []).map(a => a.login);
-          const assigneeText = assignees.length ? assignees.join(', ') : (issue.assignee?.login || '');
-
-          // Status kararı:
-          let statusName = DEFAULT_OPEN_STATUS;
-          if (issue.state === 'closed') {
-            statusName = CLOSED_STATUS;
-          } else {
-            for (const rule of LABEL_TO_STATUS) {
-              if (ghLabels.some(l => rule.match.includes(l))) {
-                statusName = rule.status;
-                break;
-              }
-            }
-          }
-
-          // Notion’da aynı Issue Number varsa UPDATE, yoksa CREATE
-          async function findExistingPageByIssueNumber(number) {
-            const resp = await notion.databases.query({
-              database_id,
-              filter: {
-                property: 'Issue Number',
-                number: { equals: number }
-              },
-              page_size: 1
-            });
-            return resp.results?.[0];
-          }
-
-          function notionPropsFromIssue() {
-            return {
-              'Name': {
-                title: [{ type: 'text', text: { content: issue.title || `#${issue.number}` } }]
-              },
-              'Assign': {
-                rich_text: assigneeText
-                  ? [{ type: 'text', text: { content: assigneeText } }]
-                  : []
-              },
-              'Status': {
-                status: { name: statusName }
-              },
-              'Issue Number': {
-                number: issue.number
-              },
-              'Issue URL': {
-                url: issue.html_url
-              }
-            };
-          }
-
-          (async () => {
-            try {
-              const existing = await findExistingPageByIssueNumber(issue.number);
-              if (existing) {
-                await notion.pages.update({
-                  page_id: existing.id,
-                  properties: notionPropsFromIssue()
-                });
-                console.log(`Updated Notion page for issue #${issue.number}`);
-              } else {
-                await notion.pages.create({
-                  parent: { database_id },
-                  properties: notionPropsFromIssue()
-                });
-                console.log(`Created Notion page for issue #${issue.number}`);
-              }
-            } catch (err) {
-              console.error('Notion sync failed:', err?.message || err);
-              process.exit(1);
-            }
-          })();
-          NODE
+      - name: Upsert → Update if exists else Create
+        env:
+          NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
+          NOTION_ISSUES_DB_ID: ${{ secrets.NOTION_ISSUES_DB_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
+          PAGE_ID: ${{ steps.query.outputs.page_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PAGE_ID" ]; then
+            echo "Updating page $PAGE_ID"
+            HTTP=$(curl -sS -X PATCH "https://api.notion.com/v1/pages/${PAGE_ID}" \
+              -H "Authorization: Bearer ${NOTION_TOKEN}" \
+              -H "Notion-Version: ${NOTION_VERSION}" \
+              -H "Content-Type: application/json" \
+              --data "$(jq -c '{ properties: . }' notion_props.json)" \
+              -w "%{http_code}" -o update.json)
+            echo "PATCH HTTP=$HTTP"; cat update.json || true
+            [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Update failed"; exit 1; }
+          else
+            echo "Creating new page in DB"
+            CREATE_PAYLOAD="$(jq -n --arg db "${NOTION_ISSUES_DB_ID}" --slurpfile p notion_props.json \
+              '{ parent: { database_id: $db }, properties: $p[0] }')"
+            HTTP=$(curl -sS -X POST "https://api.notion.com/v1/pages" \
+              -H "Authorization: Bearer ${NOTION_TOKEN}" \
+              -H "Notion-Version: ${NOTION_VERSION}" \
+              -H "Content-Type: application/json" \
+              --data "${CREATE_PAYLOAD}" \
+              -w "%{http_code}" -o create.json)
+            echo "POST HTTP=$HTTP"; cat create.json || true
+            [ "$HTTP" -ge 200 ] && [ "$HTTP" -lt 300 ] || { echo "::error:: Create failed"; exit 1; }
+          fi
