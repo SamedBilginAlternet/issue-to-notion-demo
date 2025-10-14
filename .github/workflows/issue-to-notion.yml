@@ -84,16 +84,25 @@ jobs:
             --arg assign "${{ steps.derive.outputs.assignees_text }}" \
             --arg status "${{ steps.derive.outputs.status }}" \
             --arg url "${{ steps.derive.outputs.url }}" \
-            --argjson number "${{ steps.derive.outputs.number }}" \
+            --arg number "${{ steps.derive.outputs.number }}" \
             '
+            def assignProp($a):
+              if $a == "<none>" then
+                { "rich_text": [] }
+              else
+                { "rich_text": [ { "type":"text", "text": { "content": $a } } ] }
+              end;
+
             {
-              "Name": { "title": [ { "type":"text", "text":{ "content": $title } } ] },
-              "Assign": { "rich_text": ($assign == "<none>" ? [] : [ { "type":"text", "text":{ "content": $assign } } ]) },
+              "Name": { "title": [ { "type":"text", "text": { "content": $title } } ] },
+              "Assign": assignProp($assign),
               "Status": { "status": { "name": $status } },
-              "Issue Number": { "number": $number },
+              "Issue Number": { "number": ($number | tonumber) },
               "Issue URL": { "url": $url }
             }' > notion_props.json
           echo "Props:"; cat notion_props.json
+
+
 
       - name: Query Notion DB by Issue Number
         id: query
