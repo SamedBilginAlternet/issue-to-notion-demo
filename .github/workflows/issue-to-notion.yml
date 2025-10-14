@@ -98,7 +98,7 @@ jobs:
           NUMBER_OUT:      ${{ steps.derive.outputs.number }}
           HAS_ASSIGN:      ${{ steps.schema.outputs.has_assign }}
           HAS_STATUS:      ${{ steps.schema.outputs.has_status }}
-          HAS_ISSUE_NUMBER:${{ steps.schema.outputs.has_issue_number }}
+          HAS_ISSUE_NUMBER: ${{ steps.schema.outputs.has_issue_number }}
           HAS_ISSUE_URL:   ${{ steps.schema.outputs.has_issue_url }}
           HAS_NAME:        ${{ steps.schema.outputs.has_name }}
         run: |
@@ -164,7 +164,7 @@ jobs:
           TITLE_OUT:     ${{ steps.derive.outputs.title }}
           URL_OUT:       ${{ steps.derive.outputs.url }}
           NUMBER_OUT:    ${{ steps.derive.outputs.number }}
-          HAS_ISSUE_NUMBER:${{ steps.schema.outputs.has_issue_number }}
+          HAS_ISSUE_NUMBER: ${{ steps.schema.outputs.has_issue_number }}
           HAS_ISSUE_URL: ${{ steps.schema.outputs.has_issue_url }}
           HAS_NAME:      ${{ steps.schema.outputs.has_name }}
         run: |
