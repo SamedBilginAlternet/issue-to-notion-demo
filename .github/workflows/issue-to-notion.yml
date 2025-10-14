@@ -12,7 +12,7 @@ permissions:
 jobs:
   append-to-notion:
     runs-on: ubuntu-latest
-    # Environment ADI (ör. production). Secret/var adı DEĞİL.
+    # Environment ADI: sende böyle kalsın
     environment: NOTION_TOKEN
 
     env:
@@ -34,18 +34,20 @@ jobs:
           set -euo pipefail
           [ -n "${NOTION_TOKEN:-}" ] || { echo "::error:: NOTION_TOKEN yok (Env Variables)."; exit 1; }
           [ -n "${NOTION_PAGE_ID:-}" ] || { echo "::error:: PAGE_ID yok (Env Secrets)."; exit 1; }
-          echo "OK: env wired."
+          LEN=$(printf "%s" "${NOTION_TOKEN}" | wc -c | tr -d ' ')
+          echo "OK: NOTION_TOKEN length=${LEN} (masked). PAGE_ID set."
 
       - name: Sanity GET (blocks endpoint)
         env:
           NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
           NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
         run: |
           set -e
           echo "GET /v1/blocks/${NOTION_PAGE_ID}"
           HTTP=$(curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}" \
             -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Notion-Version: 2022-06-28" \
+            -H "Notion-Version: ${NOTION_VERSION}" \
             -w "%{http_code}" -o get_block.json)
           echo "HTTP_CODE=${HTTP}"
           cat get_block.json || true
@@ -53,74 +55,74 @@ jobs:
           if [ "${HTTP}" -eq 403 ]; then echo "::error:: 403 Forbidden (Share→Invite→Can edit eksik)"; exit 1; fi
           if [ "${HTTP}" -lt 200 ] || [ "${HTTP}" -gt 299 ]; then echo "::error:: GET failed (PAGE_ID yanlış olabilir)"; exit 1; fi
 
-      - name: Build payload (rich, single-link)
+      - name: Build payload (rich, single-link) — FIXED JSON ESCAPING
         env:
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           IST_TIMEZONE: ${{ env.IST_TIMEZONE }}
           REPO: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
         run: |
-          set -e
+          set -euo pipefail
+
           DATE="$(TZ="${IST_TIMEZONE}" date +'%Y-%m-%d')"
           TITLE="$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")"
           URL="$(jq -r '.issue.html_url' "$GITHUB_EVENT_PATH")"
           NUMBER="$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")"
           BODY="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")"
           LABELS="$(jq -r '[.issue.labels[].name] | join(", ")' "$GITHUB_EVENT_PATH")"
-          BODY_TRUNC="$(printf '%s' "$BODY" | head -c 500)"
 
-          cat > body.json <<JSON
-          {
-            "children": [
-              {
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {
-                  "rich_text": [
-                    { "type": "text", "text": { "content": "Issues — ${DATE}" } }
-                  ]
-                }
-              },
-              {
-                "object": "block",
-                "type": "numbered_list_item",
-                "numbered_list_item": {
-                  "rich_text": [
-                    { "type": "text", "text": { "content": "${DATE} — #${NUMBER}: " } },
-                    { "type": "text", "text": { "content": "${TITLE}", "link": { "url": "${URL}" } },
-                      "annotations": { "bold": true } },
-                    { "type": "text", "text": { "content": "  " } },
-                    { "type": "text", "text": { "content": "(${ACTOR})" },
-                      "annotations": { "italic": true, "color": "gray" } }
-                  ],
-                  "children": [
-                    {
-                      "object": "block",
-                      "type": "paragraph",
-                      "paragraph": {
-                        "rich_text": [
-                          { "type": "text", "text": { "content": "${BODY_TRUNC}" } }
-                        ]
+          # Gövdeyi güvenli uzunlukta kısalt
+          BODY_TRUNC="$(printf '%s' "$BODY" | head -c 500)"
+          [ -n "${LABELS}" ] || LABELS="<none>"
+
+          # Tüm stringleri jq ile JSON-escape ederek yaz
+          jq -n \
+            --arg date "$DATE" \
+            --arg number "$NUMBER" \
+            --arg title "$TITLE" \
+            --arg url "$URL" \
+            --arg actor "$ACTOR" \
+            --arg body "$BODY_TRUNC" \
+            --arg labels "$LABELS" \
+            '
+            {
+              children: [
+                {
+                  object: "block",
+                  type: "heading_2",
+                  heading_2: { rich_text: [ { type: "text", text: { content: "Issues — \($date)" } } ] }
+                },
+                {
+                  object: "block",
+                  type: "numbered_list_item",
+                  numbered_list_item: {
+                    rich_text: [
+                      { type: "text", text: { content: "\($date) — #\($number): " } },
+                      { type: "text", text: { content: $title, link: { url: $url } }, annotations: { bold: true } },
+                      { type: "text", text: { content: "  " } },
+                      { type: "text", text: { content: "(\($actor))" }, annotations: { italic: true, color: "gray" } }
+                    ],
+                    children: [
+                      {
+                        object: "block",
+                        type: "paragraph",
+                        paragraph: { rich_text: [ { type: "text", text: { content: $body } } ] }
+                      },
+                      {
+                        object: "block",
+                        type: "bulleted_list_item",
+                        bulleted_list_item: {
+                          rich_text: [
+                            { type: "text", text: { content: "Labels: \($labels)" }, annotations: { bold: true, color: "gray" } }
+                          ]
+                        }
                       }
-                    },
-                    {
-                      "object": "block",
-                      "type": "bulleted_list_item",
-                      "bulleted_list_item": {
-                        "rich_text": [
-                          { "type": "text",
-                            "text": { "content": "Labels: ${LABELS:-<none>}" },
-                            "annotations": { "bold": true, "color": "gray" } }
-                        ]
-                      }
-                    }
-                  ]
-                }
-              },
-              { "object": "block", "type": "divider", "divider": {} }
-            ]
-          }
-          JSON
+                    ]
+                  }
+                },
+                { object: "block", type: "divider", divider: {} }
+              ]
+            }' > body.json
 
           echo "Payload:"; cat body.json
 
@@ -150,7 +152,8 @@ jobs:
         env:
           NOTION_TOKEN: ${{ vars.NOTION_TOKEN }}
           NOTION_PAGE_ID: ${{ secrets.PAGE_ID }}
+          NOTION_VERSION: ${{ env.NOTION_VERSION }}
         run: |
           curl -sS -X GET "https://api.notion.com/v1/blocks/${NOTION_PAGE_ID}/children?page_size=10" \
             -H "Authorization: Bearer ${NOTION_TOKEN}" \
-            -H "Notion-Version: 2022-06-28" | sed 's/"/\\"/g' | sed 's/.*/CHILDREN: &/'
+            -H "Notion-Version: ${NOTION_VERSION}" | sed 's/"/\\"/g' | sed 's/.*/CHILDREN: &/'
